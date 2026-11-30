@@ -344,6 +344,12 @@ public class Scim2ClientImpl implements Scim2Client {
         // null
         // );
 
+        // Callers don't check the status: without this a timed out patch would count as done and leave the queue.
+        if (response.getCode() >= 500) {
+            throw new ScimException(String.format("The SCIM server answered %d to PATCH %s/%s",
+                    response.getCode(), path, id));
+        }
+
         PatchResponse<T> patchResponse = new PatchResponse<>(request.getRecordType());
 
         patchResponse.setStatus(response.getCode());

@@ -371,18 +371,14 @@ public class ScimSyncJob {
     }
 
     private void joinGroup(ScimSyncJobModel jobModel) throws ScimException, SyncException {
-        boolean shouldRecreateJob = leaveOrJoinGroup(jobModel, true);
-
-        if (shouldRecreateJob) {
-            enquerer.enqueueGroupJoinJob(jobModel.getRealm().getId(), jobModel.getGroup().getId(), jobModel.getUser().getId());
-        }
+        leaveOrJoinGroup(jobModel, true);
     }
 
     private void leaveGroup(ScimSyncJobModel jobModel) throws ScimException, SyncException {
         leaveOrJoinGroup(jobModel, false);
     }
 
-    private boolean leaveOrJoinGroup(ScimSyncJobModel jobModel, boolean join) throws ScimException, SyncException {
+    private void leaveOrJoinGroup(ScimSyncJobModel jobModel, boolean join) throws ScimException, SyncException {
         UserModel userModel = jobModel.getUser();
         ComponentModel componentModel = jobModel.getComponent();
         GroupModel groupModel = jobModel.getGroup();
@@ -405,23 +401,7 @@ public class ScimSyncJob {
         boolean member = userModel.getGroupsStream().anyMatch(group -> group.getId().equals(groupModel.getId()));
         if (member != join) {
             logSupersededJob(job);
-            return false;
-        }
-
-        ScimGroupAdapter scimGroupAdapter = new ScimGroupAdapter(session, groupModel, realmModel.getId(),
-                componentModel.getId());
-
-        boolean createJobScheduled = false;
-
-        if (scimGroupAdapter.getExternalId() == null) {
-            if (!join) {
-                // The group has never been synced to SCIM — the user cannot be a member
-                // of it on the SCIM side, so a leave is a no-op.
-                log.debugf("Skipping groupLeave for group %s: group has no SCIM external id.", groupModel.getId());
-                return false;
-            }
-            enquerer.enqueueGroupCreateJob(realmModel.getId(), groupModel.getId());
-            createJobScheduled = true;
+            return;
         }
 
         ScimUserAdapter scimUserAdapter = new ScimUserAdapter(session, realmModel, componentModel, userModel);
@@ -431,25 +411,33 @@ public class ScimSyncJob {
                 // The user has never been synced to SCIM — they cannot be a member of any
                 // SCIM group, so a leave is a no-op.
                 log.debugf("Skipping groupLeave for user %s: user has no SCIM external id.", userModel.getId());
-                return false;
+                return;
             }
+            // Creating the user enqueues a join job for each of the user's groups again.
             enquerer.enqueueUserCreateJob(realmModel.getId(), componentModel.getId(), userModel.getId());
-            createJobScheduled = true;
+            return;
         }
 
-        if (createJobScheduled) {
-            return true;
-        }
-
+        ScimGroupAdapter scimGroupAdapter = new ScimGroupAdapter(session, groupModel, realmModel.getId(),
+                componentModel.getId());
         ScimClient2 scimClient = ScimClient2Factory.getClient(componentModel);
+
+        if (scimGroupAdapter.getExternalId() == null) {
+            if (!join) {
+                // The group has never been synced to SCIM — the user cannot be a member
+                // of it on the SCIM side, so a leave is a no-op.
+                log.debugf("Skipping groupLeave for group %s: group has no SCIM external id.", groupModel.getId());
+                return;
+            }
+            // Not as a separate job: every join of the group would push that job back again, so it never ran.
+            scimClient.createOrUpdateGroup(scimGroupAdapter);
+        }
 
         if (join) {
             scimClient.joinGroup(scimGroupAdapter, scimUserAdapter);
         } else {
             scimClient.leaveGroup(scimGroupAdapter, scimUserAdapter);
         }
-
-        return false;
     }
 
     private void assignRoleToGroup(ScimSyncJobModel jobModel) throws ScimException, SyncException {

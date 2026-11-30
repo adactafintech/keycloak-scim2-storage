@@ -31,6 +31,10 @@ import org.mockserver.matchers.Times;
 import org.mockserver.model.MediaType;
 import org.mockserver.verify.VerificationTimes;
 
+import dev.suvera.scim2.schema.data.group.GroupRecord;
+import dev.suvera.scim2.schema.data.misc.PatchRequest;
+import dev.suvera.scim2.schema.enums.PatchOp;
+import dev.suvera.scim2.schema.ex.ScimException;
 import dev.suvera.scim2.schema.ex.ScimRateLimitedException;
 
 /**
@@ -217,6 +221,19 @@ public class ScimHttpTransportRateLimitTests {
         Scim2Client client = new Scim2ClientBuilder("http://localhost:" + server.getPort()).build();
 
         assertThrows(ScimRateLimitedException.class, () -> client.filterUser("userName", "john"));
+    }
+
+    @Test
+    public void patchFailsOnServerErrorInsteadOfReturningTheStatus() throws Exception {
+        serveDiscoveryEndpoints();
+        server.when(request().withMethod("PATCH").withPath("/Groups/g1")).respond(response().withStatusCode(504)
+                .withBody("<html>504 Gateway Time-out</html>"));
+        Scim2Client client = new Scim2ClientBuilder("http://localhost:" + server.getPort()).build();
+        PatchRequest<GroupRecord> patch = new PatchRequest<>(GroupRecord.class);
+        patch.addOperation(PatchOp.ADD, "members", List.of());
+
+        ScimException e = assertThrows(ScimException.class, () -> client.patchGroup("g1", patch));
+        assertTrue(e.getMessage(), e.getMessage().contains("504"));
     }
 
     private void serveDiscoveryEndpoints() throws IOException {

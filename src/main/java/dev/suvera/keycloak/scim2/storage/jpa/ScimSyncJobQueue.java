@@ -17,7 +17,11 @@ import java.util.Date;
  */
 @NamedQueries({
     @NamedQuery(name="getPendingJobs", query="select u from ScimSyncJobQueue u where u.processed between 0 and 2 order by u.createdOn asc"),
-    @NamedQuery(name="getJobByIdAndAction", query="select u from ScimSyncJobQueue u where (u.userId = :userId or u.groupId = :groupId) and u.action = :action")
+    // A duplicate has the same action for the same user, group and role; a join of another user to the same group is not one.
+    @NamedQuery(name="getJobByIdAndAction", query="select u from ScimSyncJobQueue u where u.action = :action"
+            + " and (u.userId = :userId or (u.userId is null and :userId is null))"
+            + " and (u.groupId = :groupId or (u.groupId is null and :groupId is null))"
+            + " and (u.roleId = :roleId or (u.roleId is null and :roleId is null))")
 })
 @Data
 @ToString

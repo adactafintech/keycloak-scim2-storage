@@ -109,6 +109,14 @@ requests, and a **Sync all users** run puts the remaining users in the queue.
 The next **Sync changed users** run sends them, so enable the periodic sync of
 changed users when the SCIM server can limit requests.
 
+Waiting makes a **Sync all users** run longer. Keycloak runs the whole run in one
+transaction and aborts it after 5 minutes. Each user is saved in a transaction of
+its own, so the users that were sent stay synchronized, but a longer run ends with
+an error in the admin console, or in the log for a periodic sync. To allow longer
+runs, raise the default transaction timeout: the `transaction-default-timeout`
+option in Keycloak 26.8 and later, `quarkus.transaction-manager.default-transaction-timeout`
+in `conf/quarkus.properties` in earlier versions.
+
 ### Is your SCIM server compliant with SCIM 2.0?
 
 You can test the compliance level with

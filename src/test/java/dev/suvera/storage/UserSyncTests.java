@@ -318,19 +318,81 @@ public class UserSyncTests {
         // Wait until the group and the user exist on the SCIM server.
         Thread.sleep(5000);
 
-        UserResource user = testsHelper.getTestRealmResource().users()
-                .get(testsHelper.getTestRealmResource().users().search(username, true).get(0).getId());
+        UserResource user = user(username);
         user.joinGroup(groupId);
         user.leaveGroup(groupId);
         Thread.sleep(5000);
         testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerChangedUsersSync");
 
-        HttpRequest[] patches = mockServer.retrieveRecordedRequests(
-                request().withMethod("PATCH").withPath("/Groups/id-group-1"));
-        assertTrue("no membership change was sent", patches.length > 0);
-        JsonNode lastOperation = new ObjectMapper().readTree(patches[patches.length - 1].getBodyAsString())
-                .get("Operations").get(0);
-        assertEquals("remove", lastOperation.get("op").asText());
+        List<String> changes = groupMembershipChanges("id-group-1");
+        assertTrue("no membership change was sent", !changes.isEmpty());
+        assertEquals("remove id-" + username, changes.get(changes.size() - 1));
+    }
+
+    @Test
+    public void joinsOfTwoUsersToOneGroupAreBothSent() throws Exception {
+        enableScimEventListener();
+        String providerId = addProvider();
+        String groupId = testsHelper.getCreatedId(testsHelper.getTestRealmResource().groups().add(group("group-1")));
+        testsHelper.createTestUser("user-a", "pass");
+        testsHelper.createTestUser("user-b", "pass");
+        Thread.sleep(5000);
+
+        // Both join jobs fail and stay in the queue; before, the second one was taken for a duplicate of the first.
+        mockServer.stop();
+        user("user-a").joinGroup(groupId);
+        user("user-b").joinGroup(groupId);
+        Thread.sleep(5000);
+        mockServer = initMockServer(false);
+        testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerChangedUsersSync");
+
+        List<String> changes = groupMembershipChanges("id-group-1");
+        assertTrue(changes.toString(), changes.contains("add id-user-a"));
+        assertTrue(changes.toString(), changes.contains("add id-user-b"));
+    }
+
+    @Test
+    public void fullSyncCreatesAMissingGroupOnceForAllItsMembers() throws Exception {
+        String providerId = addProvider();
+        List<String> usernames = List.of("user-1", "user-2", "user-3", "user-4", "user-5");
+        for (String username : usernames) {
+            testsHelper.createTestUser(username, "pass");
+        }
+        // Without the event listener, neither the group nor the memberships reach the SCIM server.
+        String groupId = testsHelper.getCreatedId(testsHelper.getTestRealmResource().groups().add(group("group-1")));
+        for (String username : usernames) {
+            user(username).joinGroup(groupId);
+        }
+        Thread.sleep(5000);
+
+        testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerFullSync");
+        Thread.sleep(10000);
+
+        mockServer.verify(request().withMethod("POST").withPath("/Groups"), VerificationTimes.once());
+        List<String> changes = groupMembershipChanges("id-group-1");
+        for (String username : usernames) {
+            assertTrue(changes.toString(), changes.contains("add id-" + username));
+        }
+    }
+
+    private UserResource user(String username) {
+        String id = testsHelper.getTestRealmResource().users().search(username, true).get(0).getId();
+        return testsHelper.getTestRealmResource().users().get(id);
+    }
+
+    /** The membership operations sent for the group, in order, as "add id-user-a" or "remove id-user-a". */
+    private List<String> groupMembershipChanges(String externalGroupId) throws IOException {
+        List<String> changes = new java.util.ArrayList<>();
+        ObjectMapper objectMapper = new ObjectMapper();
+        for (HttpRequest patch : mockServer.retrieveRecordedRequests(
+                request().withMethod("PATCH").withPath("/Groups/" + externalGroupId))) {
+            for (JsonNode operation : objectMapper.readTree(patch.getBodyAsString()).get("Operations")) {
+                for (JsonNode member : operation.get("value")) {
+                    changes.add(operation.get("op").asText() + " " + member.get("value").asText());
+                }
+            }
+        }
+        return changes;
     }
 
     private void rateLimitUserCreate(Times times, String retryAfter) {

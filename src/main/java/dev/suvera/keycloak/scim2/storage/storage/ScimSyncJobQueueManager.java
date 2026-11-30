@@ -48,6 +48,7 @@ public class ScimSyncJobQueueManager {
         ScimSyncJobQueue existingJob = em.createNamedQuery("getJobByIdAndAction", ScimSyncJobQueue.class)
                 .setParameter("userId", job.getUserId())
                 .setParameter("groupId", job.getGroupId())
+                .setParameter("roleId", job.getRoleId())
                 .setParameter("action", job.getAction())
                 .getResultList()
                 .stream()
