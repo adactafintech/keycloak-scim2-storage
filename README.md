@@ -94,6 +94,21 @@ Two provider settings limit how long Keycloak waits for the SCIM server, in seco
 
 Leave a field empty to use the default.
 
+### Rate limits
+
+When the SCIM server answers `429 Too Many Requests`, or `503 Service Unavailable`
+with a `Retry-After` header, the plugin waits and sends the request again. It
+waits for the time in `Retry-After`, or for 1, 2, 4, 8 and 16 seconds when the
+header is missing, and for at most 60 seconds per request. Each wait is logged at
+INFO level. A `503` without `Retry-After` fails at once. After a request gives up,
+the next requests don't wait until the time it would have waited has passed.
+
+If the server still refuses after that, the job stays in the queue and doesn't
+use up one of its three attempts. The running synchronization stops sending
+requests, and a **Sync all users** run puts the remaining users in the queue.
+The next **Sync changed users** run sends them, so enable the periodic sync of
+changed users when the SCIM server can limit requests.
+
 ### Is your SCIM server compliant with SCIM 2.0?
 
 You can test the compliance level with

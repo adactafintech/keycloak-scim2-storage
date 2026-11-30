@@ -23,6 +23,9 @@ public class ScimSyncRunner {
     private static final Logger log = Logger.getLogger(ScimSyncRunner.class);
     private KeycloakSessionFactory sessionFactory;
     private ComponentModel model;
+    // Set when the SCIM server still rate limits after the wait: the rest of a full sync only goes to the queue.
+    private boolean rateLimited;
+    private int queuedUsers;
 
     public ScimSyncRunner(KeycloakSessionFactory sessionFactory, ComponentModel model) {
         this.sessionFactory = sessionFactory;
@@ -51,6 +54,10 @@ public class ScimSyncRunner {
             batchNumber++;
         } while (!users.isEmpty());
 
+        if (rateLimited) {
+            log.warnf("The SCIM server rate limits the requests. %d users stay in the queue for the next "
+                    + "\"Synchronize changed users\" run.", queuedUsers);
+        }
         log.infof("Completed synchronization of all users for realm: %s", realmId);
         return result;
     }
@@ -83,8 +90,6 @@ public class ScimSyncRunner {
 
     private void executeSyncUserJob(UserModel user, String realmId, SynchronizationResult result) {
         KeycloakModelUtils.runJobInTransaction(sessionFactory, jobSession -> {
-            ScimSyncJob sync = new ScimSyncJob(jobSession);
-
             ScimSyncJobQueue job = new ScimSyncJobQueue();
 
             String action = ScimSyncJob.CREATE_USER;
@@ -98,7 +103,13 @@ public class ScimSyncRunner {
             job.setComponentId(model.getId());
             job.setUserId(user.getId());
 
-            sync.execute(job, result);
+            if (rateLimited) {
+                ScimSyncJobQueueManagerFactory.create(jobSession).enqueueJob(job);
+                queuedUsers++;
+            } else if (!new ScimSyncJob(jobSession).execute(job, result)) {
+                rateLimited = true;
+                queuedUsers++;
+            }
         });
     }
 
@@ -106,7 +117,14 @@ public class ScimSyncRunner {
         SynchronizationResult result = new SynchronizationResult();
 
         for (List<ScimSyncJobQueue> jobs = fetchJobs(); !jobs.isEmpty(); jobs = fetchJobs()) {
-            jobs.forEach(job -> executeJob(job, result));
+            for (ScimSyncJobQueue job : jobs) {
+                // The job stays pending, so fetching again would loop until the rate limit ends.
+                if (!executeJob(job, result)) {
+                    log.warn("The SCIM server rate limits the requests. The pending jobs stay in the queue "
+                            + "for the next \"Synchronize changed users\" run.");
+                    return result;
+                }
+            }
         }
 
         return result;
@@ -125,10 +143,8 @@ public class ScimSyncRunner {
         return jobs;
     }
 
-    private void executeJob(ScimSyncJobQueue job, SynchronizationResult result) {
-        KeycloakModelUtils.runJobInTransaction(sessionFactory, kcSession -> {
-            ScimSyncJob sync = new ScimSyncJob(kcSession);
-            sync.execute(job, result);
-        });
+    private boolean executeJob(ScimSyncJobQueue job, SynchronizationResult result) {
+        return KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory,
+                kcSession -> new ScimSyncJob(kcSession).execute(job, result));
     }
 }

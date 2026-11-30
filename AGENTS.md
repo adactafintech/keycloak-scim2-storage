@@ -61,12 +61,13 @@ This is a **Keycloak User Federation SPI extension** that propagates user/group 
 2. `JobEnqueuer` persists a `ScimSyncJobQueue` JPA entity (table `SCIM_SYNC_JOB_QUEUE`) representing a pending action.
 3. `ScimSyncRunner` periodically polls pending jobs (where `processed` is 0–2) and executes them via `ScimSyncJob`.
 4. `ScimSyncJob` resolves the job type and calls `ScimClient2` (backed by `Scim2ClientImpl`, which sends requests through `ScimHttpTransport` on `java.net.http.HttpClient`) to perform the SCIM operation.
-5. On success the job is dequeued; on `ScimException` the `processed` counter is incremented (max retries = 2); other exceptions remove the job.
+5. On success the job is dequeued; on `ScimException` the `processed` counter is incremented (max retries = 2); other exceptions remove the job. On `ScimRateLimitedException` the job stays queued with an unchanged counter, and `ScimSyncRunner` stops sending for the rest of the run (a full sync only queues the remaining users); otherwise `callSyncJobs` would fetch the same pending job forever.
+6. Group membership and role jobs compare their action with the current state in Keycloak before they send it, so a job that waited in the queue doesn't undo a later change.
 
 ### SCIM HTTP client
 
 - `Scim2ClientBuilder` builds the client: HTTP/1.1, connect and request timeouts (provider settings, defaults 10 s / 100 s), optional trust-all TLS (`allowSelfSigned`, an opt-in provider setting that applies to that client only).
-- `ScimHttpTransport` adds the `Authorization` header and retries once with refreshed credentials after a 401. `OAuthTokenAuthorizer` gets and caches the token from `<authorityUrl>/protocol/openid-connect/token` (password grant when username and password are set, otherwise client credentials).
+- `ScimHttpTransport` adds the `Authorization` header and retries once with refreshed credentials after a 401. On `429`, and on `503` with `Retry-After`, it waits (`Retry-After`, or 1, 2, 4, 8, 16 s) and sends again, for at most 60 s per request (after a request gave up, the next ones skip the wait for a while); `Scim2ClientImpl` turns a response that is still rate limited into `ScimRateLimitedException`. The limit is low because event jobs run on Keycloak's single timer thread and each job runs in one transaction (300 s default timeout). `OAuthTokenAuthorizer` gets and caches the token from `<authorityUrl>/protocol/openid-connect/token` (password grant when username and password are set, otherwise client credentials).
 
 ### SPI registration
 
