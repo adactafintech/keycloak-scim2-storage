@@ -85,4 +85,12 @@
             </column>
         </addColumn>
     </changeSet>
+
+    <changeSet author="adacta" id="add-duplicate-lookup-index-to-scim-sync-job-queue">
+        <createIndex tableName="SCIM_SYNC_JOB_QUEUE" indexName="IDX_SCIM_JOB_QUEUE_LOOKUP">
+            <column name="USER_ID"/>
+            <column name="GROUP_ID"/>
+            <column name="ACTION"/>
+        </createIndex>
+    </changeSet>
 </databaseChangeLog>
