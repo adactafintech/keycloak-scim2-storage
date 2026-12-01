@@ -47,6 +47,7 @@ import dev.suvera.scim2.schema.data.user.UserRecord.UserPhoneNumber;
 import dev.suvera.scim2.schema.data.user.UserRecord.UserRole;
 import dev.suvera.scim2.schema.enums.PatchOp;
 import dev.suvera.scim2.schema.ex.ScimException;
+import dev.suvera.scim2.schema.ex.ScimRateLimitedException;
 
 /**
  * author: suvera
@@ -166,7 +167,7 @@ public class ScimClient2 {
         }
     }
 
-    private UserRecord buildScimUser(ScimUserAdapter userAdapter) {
+    private UserRecord buildScimUser(ScimUserAdapter userAdapter) throws ScimException {
         UserModel userModel = userAdapter.getLocalUserModel();
         UserRecord user = new UserRecord();
 
@@ -223,9 +224,11 @@ public class ScimClient2 {
         user.setActive(userModel.isEnabled());
 
         List<UserRecord.UserGroup> groups = new ArrayList<>();
-        userAdapter.getScimGroupsStream().forEach(groupAdapter -> {
+        for (ScimGroupAdapter groupAdapter : userAdapter.getScimGroupsStream().collect(Collectors.toList())) {
             try {
                 createOrUpdateGroup(groupAdapter);
+            } catch (ScimRateLimitedException e) {
+                throw e;
             } catch (ScimException e) {
                 log.error("", e);
             }
@@ -236,7 +239,7 @@ public class ScimClient2 {
             grp.setType("direct");
 
             groups.add(grp);
-        });
+        }
 
         List<UserRecord.UserRole> roles = userModel.getRoleMappingsStream().map(roleModel -> {
             UserRecord.UserRole role = new UserRecord.UserRole();
@@ -335,12 +338,8 @@ public class ScimClient2 {
             return;
         }
 
-        UserRecord user = null;
-        try {
-            user = findUserByUsername(scimUser.getUsername());
-        } catch (ScimException e) {
-            user = null;
-        }
+        // A failed lookup fails the job: creating the user anyway can make a duplicate.
+        UserRecord user = findUserByUsername(scimUser.getUsername());
 
         if (user == null) {
             createUser(scimUser);
@@ -463,12 +462,8 @@ public class ScimClient2 {
             return;
         }
 
-        GroupRecord originalGroupRecord = null;
-        try {
-            originalGroupRecord = findGroupByGroupName(scimGroup.getGroupModel().getName());
-        } catch (ScimException e) {
-            originalGroupRecord = null;
-        }
+        // A failed lookup fails the job: creating the group anyway can make a duplicate.
+        GroupRecord originalGroupRecord = findGroupByGroupName(scimGroup.getGroupModel().getName());
 
         if (originalGroupRecord == null) {
             createGroup(scimGroup);
@@ -506,31 +501,25 @@ public class ScimClient2 {
         groupModel.setExternalId(groupRecord.getId());
     }
 
-    public String tryToSetExternalGroupIdFromOriginalGroup(String groupName, ScimGroupAdapter scimGroupAdapter) {
+    public String tryToSetExternalGroupIdFromOriginalGroup(String groupName, ScimGroupAdapter scimGroupAdapter) throws ScimException {
         String externalId = null;
 
-        try {
-            GroupRecord groupRecord = findGroupByGroupName(groupName);
-            if (groupRecord != null) {
-                externalId = groupRecord.getId();
-                scimGroupAdapter.setExternalId(groupRecord.getId());
-            }
-        } catch (ScimException e) {
+        GroupRecord groupRecord = findGroupByGroupName(groupName);
+        if (groupRecord != null) {
+            externalId = groupRecord.getId();
+            scimGroupAdapter.setExternalId(groupRecord.getId());
         }
 
         return externalId;
     }
 
-    public String tryToSetExternalUserIdFromOriginalUser(String username, ScimUserAdapter userAdapter) {
+    public String tryToSetExternalUserIdFromOriginalUser(String username, ScimUserAdapter userAdapter) throws ScimException {
         String externalId = null;
 
-        try {
-            UserRecord externalUserRecord = findUserByUsername(username);
-            if (externalUserRecord != null) {
-                externalId = externalUserRecord.getId();
-                userAdapter.setExternalId(externalId);
-            }
-        } catch (ScimException e) {
+        UserRecord externalUserRecord = findUserByUsername(username);
+        if (externalUserRecord != null) {
+            externalId = externalUserRecord.getId();
+            userAdapter.setExternalId(externalId);
         }
 
         return externalId;

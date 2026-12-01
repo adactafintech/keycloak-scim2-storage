@@ -94,6 +94,29 @@ Two provider settings limit how long Keycloak waits for the SCIM server, in seco
 
 Leave a field empty to use the default.
 
+### Rate limits
+
+When the SCIM server answers `429 Too Many Requests`, or `503 Service Unavailable`
+with a `Retry-After` header, the plugin waits and sends the request again. It
+waits for the time in `Retry-After`, or for 1, 2, 4, 8 and 16 seconds when the
+header is missing, and for at most 60 seconds per request. Each wait is logged at
+INFO level. A `503` without `Retry-After` fails at once. After a request gives up,
+the next requests don't wait until the time it would have waited has passed.
+
+If the server still refuses after that, the job stays in the queue and doesn't
+use up one of its three attempts. The running synchronization stops sending
+requests, and a **Sync all users** run puts the remaining users in the queue.
+The next **Sync changed users** run sends them, so enable the periodic sync of
+changed users when the SCIM server can limit requests.
+
+Waiting makes a **Sync all users** run longer. Keycloak runs the whole run in one
+transaction and aborts it after 5 minutes. Each user is saved in a transaction of
+its own, so the users that were sent stay synchronized, but a longer run ends with
+an error in the admin console, or in the log for a periodic sync. To allow longer
+runs, raise the default transaction timeout: the `transaction-default-timeout`
+option in Keycloak 26.8 and later, `quarkus.transaction-manager.default-transaction-timeout`
+in `conf/quarkus.properties` in earlier versions.
+
 ### Is your SCIM server compliant with SCIM 2.0?
 
 You can test the compliance level with

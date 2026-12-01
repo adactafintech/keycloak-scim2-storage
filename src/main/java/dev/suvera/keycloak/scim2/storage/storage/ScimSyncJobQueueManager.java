@@ -6,6 +6,10 @@ import org.keycloak.models.KeycloakSession;
 
 import dev.suvera.keycloak.scim2.storage.jpa.ScimSyncJobQueue;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.TypedQuery;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 public class ScimSyncJobQueueManager {
     private static final Logger log = Logger.getLogger(ScimSyncJob.class);
@@ -45,14 +49,7 @@ public class ScimSyncJobQueueManager {
     }
 
     private ScimSyncJobQueue enqueueJob(ScimSyncJobQueue job, boolean resetProcessed) {
-        ScimSyncJobQueue existingJob = em.createNamedQuery("getJobByIdAndAction", ScimSyncJobQueue.class)
-                .setParameter("userId", job.getUserId())
-                .setParameter("groupId", job.getGroupId())
-                .setParameter("action", job.getAction())
-                .getResultList()
-                .stream()
-                .findFirst()
-                .orElse(null);
+        ScimSyncJobQueue existingJob = findDuplicate(job);
 
         if (existingJob != null) {
             log.debugf("Job %s with action %s already exists", job.getId(), job.getAction());
@@ -66,5 +63,31 @@ public class ScimSyncJobQueueManager {
         log.debugf("Persisting job %s with action %s", job.getId(), job.getAction());
         em.persist(job);
         return job;
+    }
+
+    /**
+     * A duplicate has the same action for the same user, group and role; a join of another user to the same group
+     * is not one. A null field is matched with "is null" rather than "(f = :p or (f is null and :p is null))",
+     * so that the database can use the index on USER_ID, GROUP_ID and ACTION.
+     */
+    private ScimSyncJobQueue findDuplicate(ScimSyncJobQueue job) {
+        Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("userId", job.getUserId());
+        fields.put("groupId", job.getGroupId());
+        fields.put("action", job.getAction());
+        fields.put("roleId", job.getRoleId());
+
+        StringBuilder jpql = new StringBuilder("select u from ScimSyncJobQueue u where 1 = 1");
+        fields.forEach((name, value) -> jpql.append(" and u.").append(name)
+                .append(value == null ? " is null" : " = :" + name));
+
+        TypedQuery<ScimSyncJobQueue> query = em.createQuery(jpql.toString(), ScimSyncJobQueue.class);
+        fields.forEach((name, value) -> {
+            if (value != null) {
+                query.setParameter(name, value);
+            }
+        });
+
+        return query.setMaxResults(1).getResultList().stream().findFirst().orElse(null);
     }
 }

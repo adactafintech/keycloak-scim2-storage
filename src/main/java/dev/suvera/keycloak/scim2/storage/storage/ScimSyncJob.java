@@ -16,6 +16,7 @@ import org.keycloak.storage.user.SynchronizationResult;
 import dev.suvera.keycloak.scim2.storage.ex.SyncException;
 import dev.suvera.keycloak.scim2.storage.jpa.ScimSyncJobQueue;
 import dev.suvera.scim2.schema.ex.ScimException;
+import dev.suvera.scim2.schema.ex.ScimRateLimitedException;
 
 /**
  * author: suvera
@@ -46,16 +47,20 @@ public class ScimSyncJob {
         queueManager = ScimSyncJobQueueManagerFactory.create(session);
     }
 
-    public void execute(ScimSyncJobQueue job) {
-        execute(job, null);
+    public boolean execute(ScimSyncJobQueue job) {
+        return execute(job, null);
     }
 
-    public void execute(ScimSyncJobQueue job, SynchronizationResult result) {
+    public boolean execute(ScimSyncJobQueue job, SynchronizationResult result) {
         ScimSyncJobModel jobModel = new ScimSyncJobModel(job);
-        execute(jobModel, result);
+        return execute(jobModel, result);
     }
 
-    public void execute(ScimSyncJobModel jobModel, SynchronizationResult result) {
+    /**
+     * @return {@code false} when the SCIM server still rate limits the requests: the job stays in the queue without
+     *         using up a retry, and the caller should stop sending further jobs in this run
+     */
+    public boolean execute(ScimSyncJobModel jobModel, SynchronizationResult result) {
         ScimSyncJobQueue job = queueManager.enqueueJob(jobModel.getJob());
         jobModel.setJob(job);
         jobModel.getMissingKeycloakModelsFromSession(session);
@@ -64,20 +69,24 @@ public class ScimSyncJob {
             log.infof("Dropping SCIM sync job %s with action %s, realm %s no longer exists.",
                 job.getId(), job.getAction(), job.getRealmId());
             queueManager.dequeueJob(job);
-            return;
+            return true;
         }
 
         if (isProvisioningDisabled(jobModel)) {
             log.infof("Skipping SCIM sync job %s with action %s, the %s provider is disabled.",
                 job.getId(), job.getAction(), SkssStorageProviderFactory.PROVIDER_ID);
             queueManager.dequeueJob(job);
-            return;
+            return true;
         }
 
         try {
             log.infof("Executing SCIM sync job %s with action %s", job.getId(), job.getAction());
             executeJob(jobModel, result);
             queueManager.dequeueJob(job);
+        } catch (ScimRateLimitedException e) {
+            log.warnf("SCIM sync job %s with action %s stays in the queue for the next synchronization. %s",
+                job.getId(), job.getAction(), e.getMessage());
+            return false;
         } catch (ScimException e) {
             queueManager.increaseRetry(job);
             log.error(e.getMessage(), e);
@@ -91,6 +100,7 @@ public class ScimSyncJob {
             queueManager.dequeueJob(job);
             log.info(e.getMessage(), e);
         }
+        return true;
     }
 
     private boolean isProvisioningDisabled(ScimSyncJobModel jobModel) {
@@ -279,6 +289,11 @@ public class ScimSyncJob {
             throw new SyncException("Could not find role by id: %s. Canceling assign/unassign role to user action.", job.getUserId());
         }
 
+        if (userModel.hasDirectRole(roleModel) != join) {
+            logSupersededJob(job);
+            return;
+        }
+
         ComponentModel componentModel = getComponentModel(jobModel);
         ScimUserAdapter scimUserAdapter = new ScimUserAdapter(session, realmModel, componentModel, userModel);
 
@@ -356,18 +371,14 @@ public class ScimSyncJob {
     }
 
     private void joinGroup(ScimSyncJobModel jobModel) throws ScimException, SyncException {
-        boolean shouldRecreateJob = leaveOrJoinGroup(jobModel, true);
-
-        if (shouldRecreateJob) {
-            enquerer.enqueueGroupJoinJob(jobModel.getRealm().getId(), jobModel.getGroup().getId(), jobModel.getUser().getId());
-        }
+        leaveOrJoinGroup(jobModel, true);
     }
 
     private void leaveGroup(ScimSyncJobModel jobModel) throws ScimException, SyncException {
         leaveOrJoinGroup(jobModel, false);
     }
 
-    private boolean leaveOrJoinGroup(ScimSyncJobModel jobModel, boolean join) throws ScimException, SyncException {
+    private void leaveOrJoinGroup(ScimSyncJobModel jobModel, boolean join) throws ScimException, SyncException {
         UserModel userModel = jobModel.getUser();
         ComponentModel componentModel = jobModel.getComponent();
         GroupModel groupModel = jobModel.getGroup();
@@ -387,20 +398,10 @@ public class ScimSyncJob {
             throw new SyncException("Could not find group by id: %s. Canceling leave/group action.", job.getUserId());
         }
 
-        ScimGroupAdapter scimGroupAdapter = new ScimGroupAdapter(session, groupModel, realmModel.getId(),
-                componentModel.getId());
-
-        boolean createJobScheduled = false;
-
-        if (scimGroupAdapter.getExternalId() == null) {
-            if (!join) {
-                // The group has never been synced to SCIM — the user cannot be a member
-                // of it on the SCIM side, so a leave is a no-op.
-                log.debugf("Skipping groupLeave for group %s: group has no SCIM external id.", groupModel.getId());
-                return false;
-            }
-            enquerer.enqueueGroupCreateJob(realmModel.getId(), groupModel.getId());
-            createJobScheduled = true;
+        boolean member = userModel.getGroupsStream().anyMatch(group -> group.getId().equals(groupModel.getId()));
+        if (member != join) {
+            logSupersededJob(job);
+            return;
         }
 
         ScimUserAdapter scimUserAdapter = new ScimUserAdapter(session, realmModel, componentModel, userModel);
@@ -410,25 +411,33 @@ public class ScimSyncJob {
                 // The user has never been synced to SCIM — they cannot be a member of any
                 // SCIM group, so a leave is a no-op.
                 log.debugf("Skipping groupLeave for user %s: user has no SCIM external id.", userModel.getId());
-                return false;
+                return;
             }
+            // Creating the user enqueues a join job for each of the user's groups again.
             enquerer.enqueueUserCreateJob(realmModel.getId(), componentModel.getId(), userModel.getId());
-            createJobScheduled = true;
+            return;
         }
 
-        if (createJobScheduled) {
-            return true;
-        }
-
+        ScimGroupAdapter scimGroupAdapter = new ScimGroupAdapter(session, groupModel, realmModel.getId(),
+                componentModel.getId());
         ScimClient2 scimClient = ScimClient2Factory.getClient(componentModel);
+
+        if (scimGroupAdapter.getExternalId() == null) {
+            if (!join) {
+                // The group has never been synced to SCIM — the user cannot be a member
+                // of it on the SCIM side, so a leave is a no-op.
+                log.debugf("Skipping groupLeave for group %s: group has no SCIM external id.", groupModel.getId());
+                return;
+            }
+            // Not as a separate job: every join of the group would push that job back again, so it never ran.
+            scimClient.createOrUpdateGroup(scimGroupAdapter);
+        }
 
         if (join) {
             scimClient.joinGroup(scimGroupAdapter, scimUserAdapter);
         } else {
             scimClient.leaveGroup(scimGroupAdapter, scimUserAdapter);
         }
-
-        return false;
     }
 
     private void assignRoleToGroup(ScimSyncJobModel jobModel) throws ScimException, SyncException {
@@ -453,6 +462,11 @@ public class ScimSyncJob {
             throw new SyncException("Could not find role by id: %s. Canceling assign/unassign role to group action.", job.getUserId());
         }
 
+        if (groupModel.hasDirectRole(roleModel) != join) {
+            logSupersededJob(job);
+            return;
+        }
+
         ComponentModel componentModel = getComponentModel(jobModel);
         ScimGroupAdapter scimGroupAdapter = new ScimGroupAdapter(session, groupModel, realmModel.getId(),
             componentModel.getId());
@@ -464,5 +478,11 @@ public class ScimSyncJob {
         } else {
             scimClient.unassignRoleFromGroup(scimGroupAdapter, roleModel);
         }
+    }
+
+    /** A job that waited in the queue must not undo a later change, such as a join job after the user left. */
+    private static void logSupersededJob(ScimSyncJobQueue job) {
+        log.infof("Skipping SCIM sync job %s with action %s, a later change in Keycloak reverted it.",
+            job.getId(), job.getAction());
     }
 }

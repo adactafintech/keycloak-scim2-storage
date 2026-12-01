@@ -1,6 +1,7 @@
 package dev.suvera.storage;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.mockserver.model.HttpRequest.request;
 import static org.mockserver.model.HttpResponse.response;
 
@@ -8,6 +9,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Properties;
 
 import org.jboss.arquillian.junit.Arquillian;
@@ -22,10 +24,16 @@ import org.junit.runner.Description;
 import org.junit.runner.RunWith;
 import org.keycloak.client.registration.ClientRegistrationException;
 import org.keycloak.common.util.MultivaluedHashMap;
+import org.keycloak.admin.client.resource.UserResource;
 import org.keycloak.quickstart.test.FluentTestsHelper;
 import org.keycloak.representations.idm.ComponentRepresentation;
+import org.keycloak.representations.idm.GroupRepresentation;
+import org.keycloak.representations.idm.RealmRepresentation;
 import org.mockserver.integration.ClientAndServer;
 import org.mockserver.matchers.MatchType;
+import org.mockserver.matchers.TimeToLive;
+import org.mockserver.matchers.Times;
+import org.mockserver.model.HttpRequest;
 import org.mockserver.model.JsonBody;
 import org.mockserver.model.MediaType;
 import org.mockserver.verify.VerificationTimes;
@@ -264,6 +272,151 @@ public class UserSyncTests {
         System.out.println("syncAllUsers ended: %s".formatted(LocalDateTime.now()));
     }
 
+    @Test
+    public void rateLimitedCreateIsSentAgainAfterRetryAfter() throws Exception {
+        String providerId = addProvider();
+        rateLimitUserCreate(Times.once(), "1");
+        String username = "federated-user";
+
+        testsHelper.createTestUser(username, "pass");
+        verifyUserCreate(mockServer, username, VerificationTimes.exactly(2));
+
+        // The job succeeded, so it is not in the queue any more.
+        testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerChangedUsersSync");
+        verifyUserCreate(mockServer, username, VerificationTimes.exactly(2));
+    }
+
+    @Test
+    public void rateLimitedJobDoesNotUseUpItsRetries() throws Exception {
+        String providerId = addProvider();
+        // Longer than the client waits, so every attempt fails at once.
+        rateLimitUserCreate(Times.unlimited(), "3600");
+        String username = "federated-user";
+
+        testsHelper.createTestUser(username, "pass");
+        Thread.sleep(5000);
+        // Before, three failed attempts dropped the job from the queue.
+        for (int i = 0; i < 3; i++) {
+            testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerChangedUsersSync");
+        }
+
+        mockServer.stop();
+        mockServer = initMockServer(false);
+        testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerChangedUsersSync");
+
+        verifyUserCreate(mockServer, username, VerificationTimes.once());
+    }
+
+    @Test
+    public void delayedJoinJobDoesNotUndoALaterLeave() throws Exception {
+        enableScimEventListener();
+        String providerId = addProvider();
+        Response created = testsHelper.getTestRealmResource().groups().add(group("group-1"));
+        String groupId = testsHelper.getCreatedId(created);
+        String username = "federated-user";
+        testsHelper.createTestUser(username, "pass");
+        // Wait until the group and the user exist on the SCIM server.
+        Thread.sleep(5000);
+
+        UserResource user = user(username);
+        user.joinGroup(groupId);
+        user.leaveGroup(groupId);
+        Thread.sleep(5000);
+        testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerChangedUsersSync");
+
+        List<String> changes = groupMembershipChanges("id-group-1");
+        assertTrue("no membership change was sent", !changes.isEmpty());
+        assertEquals("remove id-" + username, changes.get(changes.size() - 1));
+    }
+
+    @Test
+    public void joinsOfTwoUsersToOneGroupAreBothSent() throws Exception {
+        enableScimEventListener();
+        String providerId = addProvider();
+        String groupId = testsHelper.getCreatedId(testsHelper.getTestRealmResource().groups().add(group("group-1")));
+        testsHelper.createTestUser("user-a", "pass");
+        testsHelper.createTestUser("user-b", "pass");
+        Thread.sleep(5000);
+
+        // Both join jobs fail and stay in the queue; before, the second one was taken for a duplicate of the first.
+        mockServer.stop();
+        user("user-a").joinGroup(groupId);
+        user("user-b").joinGroup(groupId);
+        Thread.sleep(5000);
+        mockServer = initMockServer(false);
+        testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerChangedUsersSync");
+
+        List<String> changes = groupMembershipChanges("id-group-1");
+        assertTrue(changes.toString(), changes.contains("add id-user-a"));
+        assertTrue(changes.toString(), changes.contains("add id-user-b"));
+    }
+
+    @Test
+    public void fullSyncCreatesAMissingGroupOnceForAllItsMembers() throws Exception {
+        String providerId = addProvider();
+        List<String> usernames = List.of("user-1", "user-2", "user-3", "user-4", "user-5");
+        for (String username : usernames) {
+            testsHelper.createTestUser(username, "pass");
+        }
+        // Without the event listener, neither the group nor the memberships reach the SCIM server.
+        String groupId = testsHelper.getCreatedId(testsHelper.getTestRealmResource().groups().add(group("group-1")));
+        for (String username : usernames) {
+            user(username).joinGroup(groupId);
+        }
+        Thread.sleep(5000);
+
+        testsHelper.getTestRealmResource().userStorage().syncUsers(providerId, "triggerFullSync");
+        Thread.sleep(10000);
+
+        mockServer.verify(request().withMethod("POST").withPath("/Groups"), VerificationTimes.once());
+        List<String> changes = groupMembershipChanges("id-group-1");
+        for (String username : usernames) {
+            assertTrue(changes.toString(), changes.contains("add id-" + username));
+        }
+    }
+
+    private UserResource user(String username) {
+        String id = testsHelper.getTestRealmResource().users().search(username, true).get(0).getId();
+        return testsHelper.getTestRealmResource().users().get(id);
+    }
+
+    /** The membership operations sent for the group, in order, as "add id-user-a" or "remove id-user-a". */
+    private List<String> groupMembershipChanges(String externalGroupId) throws IOException {
+        List<String> changes = new java.util.ArrayList<>();
+        ObjectMapper objectMapper = new ObjectMapper();
+        for (HttpRequest patch : mockServer.retrieveRecordedRequests(
+                request().withMethod("PATCH").withPath("/Groups/" + externalGroupId))) {
+            for (JsonNode operation : objectMapper.readTree(patch.getBodyAsString()).get("Operations")) {
+                for (JsonNode member : operation.get("value")) {
+                    changes.add(operation.get("op").asText() + " " + member.get("value").asText());
+                }
+            }
+        }
+        return changes;
+    }
+
+    private void rateLimitUserCreate(Times times, String retryAfter) {
+        // A higher priority than the success response that initMockServer sets up.
+        mockServer
+            .when(request().withMethod("POST").withPath("/Users"), times, TimeToLive.unlimited(), 10)
+            .respond(response().withStatusCode(429).withHeader("Retry-After", retryAfter));
+    }
+
+    private void enableScimEventListener() {
+        RealmRepresentation realm = testsHelper.getTestRealmResource().toRepresentation();
+        realm.setEventsListeners(List.of("jboss-logging", "scim-event-listener"));
+        realm.setAdminEventsEnabled(true);
+        // The listener reads the group id from the representation of the admin event.
+        realm.setAdminEventsDetailsEnabled(true);
+        testsHelper.getTestRealmResource().update(realm);
+    }
+
+    private static GroupRepresentation group(String name) {
+        GroupRepresentation group = new GroupRepresentation();
+        group.setName(name);
+        return group;
+    }
+
     private String addProvider() throws JsonProcessingException, ClientRegistrationException {
         String providerId, username, password, clientId;
         providerId = SkssStorageProviderFactory.PROVIDER_ID;
@@ -366,6 +519,34 @@ public class UserSyncTests {
 
                     return response()
                         .withStatusCode(200)
+                        .withBody(jsonNode.toString(), MediaType.APPLICATION_JSON);
+                }
+            );
+
+        mockServer
+            .when(
+                request()
+                .withMethod("GET")
+                .withPath("/Groups"))
+            .respond(
+                response()
+                    .withStatusCode(200)
+                    .withBody(loadStringResource("/empty-list-response.json"), MediaType.APPLICATION_JSON)
+            );
+
+        mockServer
+            .when(
+                request()
+                .withMethod("POST")
+                .withPath("/Groups"))
+            .respond(
+                httpRequest -> {
+                    ObjectMapper objectMapper = new ObjectMapper();
+                    JsonNode jsonNode = objectMapper.readTree(httpRequest.getBody().toString());
+                    ((ObjectNode) jsonNode).put("id", "id-" + jsonNode.get("displayName").asText());
+
+                    return response()
+                        .withStatusCode(201)
                         .withBody(jsonNode.toString(), MediaType.APPLICATION_JSON);
                 }
             );

@@ -16,6 +16,7 @@ import dev.suvera.scim2.schema.data.sp.SpConfig;
 import dev.suvera.scim2.schema.enums.HttpMethod;
 import dev.suvera.scim2.schema.enums.ScimOperation;
 import dev.suvera.scim2.schema.ex.ScimException;
+import dev.suvera.scim2.schema.ex.ScimRateLimitedException;
 import dev.suvera.scim2.schema.util.Scim2Protocol;
 import dev.suvera.scim2.schema.util.UrlUtil;
 import lombok.Data;
@@ -206,14 +207,22 @@ public class Scim2ClientImpl implements Scim2Client {
             builder.GET();
         }
 
+        HttpResponse<String> response;
         try {
-            return transport.send(builder);
+            response = transport.send(builder);
         } catch (IOException e) {
             throw new ScimException("Could not send HTTP request to scim2 service", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ScimException("Interrupted while sending HTTP request to scim2 service", e);
         }
+
+        if (ScimHttpTransport.isRateLimited(response)) {
+            throw new ScimRateLimitedException(String.format(
+                    "The SCIM server still answers %d to %s %s after waiting for its rate limit.",
+                    response.statusCode(), method, StringUtils.substringBefore(path, "?")));
+        }
+        return response;
     }
 
     @Override
@@ -334,6 +343,12 @@ public class Scim2ClientImpl implements Scim2Client {
         // resourceType,
         // null
         // );
+
+        // Callers don't check the status: without this a timed out patch would count as done and leave the queue.
+        if (response.getCode() >= 500) {
+            throw new ScimException(String.format("The SCIM server answered %d to PATCH %s/%s",
+                    response.getCode(), path, id));
+        }
 
         PatchResponse<T> patchResponse = new PatchResponse<>(request.getRecordType());
 

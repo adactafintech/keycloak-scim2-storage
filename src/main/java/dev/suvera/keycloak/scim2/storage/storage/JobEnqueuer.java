@@ -240,7 +240,8 @@ public class JobEnqueuer {
         String groupId = job.getGroupId() != null ? job.getGroupId() : "null";
         String roleId = job.getRoleId() != null ? job.getRoleId() : "null";
 
-        String raw = userId + ":" + groupId + ":" + roleId;
+        // With the action, a leave job doesn't replace the pending timer task of a join job, and so on.
+        String raw = job.getAction() + ":" + userId + ":" + groupId + ":" + roleId;
         UUID uuid = UUID.nameUUIDFromBytes(raw.getBytes(StandardCharsets.UTF_8));
         return uuid.toString();
     }

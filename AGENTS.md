@@ -61,12 +61,13 @@ This is a **Keycloak User Federation SPI extension** that propagates user/group 
 2. `JobEnqueuer` persists a `ScimSyncJobQueue` JPA entity (table `SCIM_SYNC_JOB_QUEUE`) representing a pending action.
 3. `ScimSyncRunner` periodically polls pending jobs (where `processed` is 0–2) and executes them via `ScimSyncJob`.
 4. `ScimSyncJob` resolves the job type and calls `ScimClient2` (backed by `Scim2ClientImpl`, which sends requests through `ScimHttpTransport` on `java.net.http.HttpClient`) to perform the SCIM operation.
-5. On success the job is dequeued; on `ScimException` the `processed` counter is incremented (max retries = 2); other exceptions remove the job.
+5. On success the job is dequeued; on `ScimException` the `processed` counter is incremented (max retries = 2); other exceptions remove the job. On `ScimRateLimitedException` the job stays queued with an unchanged counter, and `ScimSyncRunner` stops sending for the rest of the run (a full sync only queues the remaining users); otherwise `callSyncJobs` would fetch the same pending job forever.
+6. Group membership and role jobs compare their action with the current state in Keycloak before they send it, so a job that waited in the queue doesn't undo a later change. A join job creates a group that isn't on the SCIM server yet in the same call; a separate group create job would be pushed back by every other join of that group and never run.
 
 ### SCIM HTTP client
 
 - `Scim2ClientBuilder` builds the client: HTTP/1.1, connect and request timeouts (provider settings, defaults 10 s / 100 s), optional trust-all TLS (`allowSelfSigned`, an opt-in provider setting that applies to that client only).
-- `ScimHttpTransport` adds the `Authorization` header and retries once with refreshed credentials after a 401. `OAuthTokenAuthorizer` gets and caches the token from `<authorityUrl>/protocol/openid-connect/token` (password grant when username and password are set, otherwise client credentials).
+- `ScimHttpTransport` adds the `Authorization` header and retries once with refreshed credentials after a 401. On `429`, and on `503` with `Retry-After`, it waits (`Retry-After`, or 1, 2, 4, 8, 16 s) and sends again, for at most 60 s per request (after a request gave up, the next ones skip the wait for a while); `Scim2ClientImpl` turns a response that is still rate limited into `ScimRateLimitedException`, and a PATCH answered with 5xx into `ScimException` (callers ignore the PATCH status, so the job would count as done). The limit is low because event jobs run on Keycloak's single timer thread and each job runs in one transaction (300 s default timeout). `OAuthTokenAuthorizer` gets and caches the token from `<authorityUrl>/protocol/openid-connect/token` (password grant when username and password are set, otherwise client credentials).
 
 ### SPI registration
 
@@ -90,7 +91,7 @@ Managed via Liquibase (`src/main/resources/META-INF/skss-changelog.xml`). Custom
 - **SCIM client caching**: `ScimClient2Factory` maintains a `ConcurrentHashMap` of `ScimClient2` instances keyed on `ComponentModel.getId()`. Clients are rebuilt when the component's config hash (`ScimClient2.getClientHashFromModel`) changes; include new client-relevant settings in that hash.
 - **Provider settings**: defined in `SkssStorageProviderFactory`; secrets use `ProviderConfigProperty.PASSWORD` with `.secret(true)` so Keycloak masks them in the admin API and exports. Validate settings in `validateConfiguration`.
 - **Lombok on JPA entities**: `ScimSyncJobQueue` and `FederatedGroupAttributeEntity` use `@Data`/`@ToString` — avoid adding Lombok annotations that conflict with JPA (e.g., `@EqualsAndHashCode` on `@Entity`).
-- **Job deduplication**: `enqueueJob` checks for an existing job with the same `userId`/`groupId`/`action` triple before persisting, preventing duplicate queued operations.
+- **Job deduplication**: `enqueueJob` checks for an existing job with the same `action`, `userId`, `groupId` and `roleId` (a null matches only null) before persisting, preventing duplicate queued operations. Matching on fewer fields merges different jobs, for example the joins of two users to one group. The lookup matches a null field with `is null`, not with `(f = :p or (f is null and :p is null))`, so that the database can use the index `IDX_SCIM_JOB_QUEUE_LOOKUP` on `USER_ID`, `GROUP_ID` and `ACTION`.
 - **Namespaces**: Jakarta EE APIs are used under `jakarta.*` (no `javax.*` Jakarta EE imports; JDK packages such as `javax.net.ssl` are fine).
 - **Logging**: Uses `org.jboss.logging.Logger` everywhere (provided by Keycloak); no SLF4J or Log4j.
 - **Releases**: bump the `<version>` in `pom.xml` to publish a release on merge to `master`.
