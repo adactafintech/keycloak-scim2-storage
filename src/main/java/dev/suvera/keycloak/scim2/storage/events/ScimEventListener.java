@@ -40,6 +40,12 @@ public class ScimEventListener implements EventListenerProvider {
 
     @Override
     public void onEvent(Event event) {
+        // Review Profile in the first broker login flow fires UPDATE_PROFILE before the user exists.
+        // The user is provisioned when the flow creates it, through SkssStorageProvider.addUser.
+        if (event.getUserId() == null) {
+            log.debugf("Skipping event %s without a user id", event.getType());
+            return;
+        }
         String realmId = event.getRealmId();
         RealmModel realm = session.realms().getRealm(realmId);
         MDC.put(MDC_REALM_KEY, resolveRealmName(realm, realmId));
