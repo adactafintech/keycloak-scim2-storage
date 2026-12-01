@@ -208,8 +208,9 @@ public class JobEnqueuer {
     }
 
     private void run(ScimSyncJobQueue job) {
-        queueManager.enqueueJobAndResetProcessed(job);
+        // Validates the job before it is saved, so a job without a user or group never reaches the queue.
         String id = generateJobId(job);
+        queueManager.enqueueJobAndResetProcessed(job);
         String realmName = resolveRealmName(job.getRealmId());
 
         timer.scheduleTask(s -> {
