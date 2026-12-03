@@ -58,7 +58,7 @@ This is a **Keycloak User Federation SPI extension** that propagates user/group 
 ### Data flow
 
 1. Keycloak user/group events are captured by `ScimEventListener` (admin events) and trigger calls to `JobEnqueuer`.
-2. `JobEnqueuer` persists a `ScimSyncJobQueue` JPA entity (table `SCIM_SYNC_JOB_QUEUE`) representing a pending action.
+2. `JobEnqueuer` persists a `ScimSyncJobQueue` JPA entity (table `SCIM_SYNC_JOB_QUEUE`) representing a pending action. Only after the transaction commits does it schedule a timer task (500 ms) that loads the job by its id and sends it; before the commit the task can't see the job and would save it a second time under the same id. A job that is gone was sent by another run and is skipped, never saved again.
 3. `ScimSyncRunner` periodically polls pending jobs (where `processed` is 0–2) and executes them via `ScimSyncJob`.
 4. `ScimSyncJob` resolves the job type and calls `ScimClient2` (backed by `Scim2ClientImpl`, which sends requests through `ScimHttpTransport` on `java.net.http.HttpClient`) to perform the SCIM operation.
 5. On success the job is dequeued; on `ScimException` the `processed` counter is incremented (max retries = 2); other exceptions remove the job. On `ScimRateLimitedException` the job stays queued with an unchanged counter, and `ScimSyncRunner` stops sending for the rest of the run (a full sync only queues the remaining users); otherwise `callSyncJobs` would fetch the same pending job forever.

@@ -61,8 +61,27 @@ public class ScimSyncJob {
      *         using up a retry, and the caller should stop sending further jobs in this run
      */
     public boolean execute(ScimSyncJobModel jobModel, SynchronizationResult result) {
-        ScimSyncJobQueue job = queueManager.enqueueJob(jobModel.getJob());
-        jobModel.setJob(job);
+        jobModel.setJob(queueManager.enqueueJob(jobModel.getJob()));
+        return run(jobModel, result);
+    }
+
+    /**
+     * Runs a job that is in the queue already. A job that is gone was sent by another run: it is skipped, and not
+     * saved and sent again.
+     *
+     * @return {@code false} when the SCIM server still rate limits the requests, as {@link #execute}
+     */
+    public boolean executeQueued(String jobId, SynchronizationResult result) {
+        ScimSyncJobQueue job = queueManager.findJob(jobId);
+        if (job == null) {
+            log.debugf("Skipping SCIM sync job %s, it is no longer in the queue.", jobId);
+            return true;
+        }
+        return run(new ScimSyncJobModel(job), result);
+    }
+
+    private boolean run(ScimSyncJobModel jobModel, SynchronizationResult result) {
+        ScimSyncJobQueue job = jobModel.getJob();
         jobModel.getMissingKeycloakModelsFromSession(session);
 
         if (jobModel.getRealm() == null) {

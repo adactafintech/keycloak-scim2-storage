@@ -5,6 +5,7 @@ import java.util.UUID;
 
 import org.jboss.logging.Logger;
 import org.jboss.logging.MDC;
+import org.keycloak.models.AbstractKeycloakTransaction;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
@@ -209,27 +210,38 @@ public class JobEnqueuer {
 
     private void run(ScimSyncJobQueue job) {
         // Validates the job before it is saved, so a job without a user or group never reaches the queue.
-        String id = generateJobId(job);
-        queueManager.enqueueJobAndResetProcessed(job);
+        String taskName = generateJobId(job);
+        // An equal job that is already in the queue is the one to send, not the new one.
+        String jobId = queueManager.enqueueJobAndResetProcessed(job).getId();
         String realmName = resolveRealmName(job.getRealmId());
 
+        // Before the commit, the task can't see the job yet and would save it a second time under the same id.
+        session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+            @Override
+            protected void commitImpl() {
+                scheduleJob(taskName, jobId, realmName);
+            }
+
+            @Override
+            protected void rollbackImpl() {
+                // The job was not saved, so there is nothing to send.
+            }
+        });
+    }
+
+    private void scheduleJob(String taskName, String jobId, String realmName) {
         timer.scheduleTask(s -> {
-            timer.cancelTask(id);
+            timer.cancelTask(taskName);
             MDC.clear();
             if (realmName != null) {
                 MDC.put(MDC_REALM_KEY, realmName);
             }
             try {
-                ScimSyncJob sync = new ScimSyncJob(s);
-
-                ScimSyncJobQueue syncJobQueue = new ScimSyncJobQueue(job);
-                SynchronizationResult result = new SynchronizationResult();
-
-                sync.execute(syncJobQueue, result);
+                new ScimSyncJob(s).executeQueued(jobId, new SynchronizationResult());
             } finally {
                 MDC.remove(MDC_REALM_KEY);
             }
-        }, 500, id);
+        }, 500, taskName);
     }
 
     private String generateJobId(ScimSyncJobQueue job) {

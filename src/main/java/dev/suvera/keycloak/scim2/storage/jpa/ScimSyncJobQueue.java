@@ -25,20 +25,6 @@ import java.util.Date;
 public class ScimSyncJobQueue {
     public ScimSyncJobQueue() { }
 
-    public ScimSyncJobQueue(ScimSyncJobQueue other) {
-        this.id = other.id;
-        this.userId = other.userId;
-        this.groupId = other.groupId;
-        this.action = other.action;
-        this.realmId = other.realmId;
-        this.componentId = other.componentId;
-        this.processed = other.processed;
-        this.createdOn = other.createdOn != null ? new Date(other.createdOn.getTime()) : null;
-        this.externalId = other.externalId;
-        this.roleId = other.roleId;
-        this.roleName = other.roleName;
-    }
-
     @Id
     @Column(name = "ID")
     private String id;
