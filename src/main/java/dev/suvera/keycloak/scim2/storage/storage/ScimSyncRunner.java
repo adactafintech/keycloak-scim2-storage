@@ -145,6 +145,6 @@ public class ScimSyncRunner {
 
     private boolean executeJob(ScimSyncJobQueue job, SynchronizationResult result) {
         return KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory,
-                kcSession -> new ScimSyncJob(kcSession).execute(job, result));
+                kcSession -> new ScimSyncJob(kcSession).executeQueued(job.getId(), result));
     }
 }

@@ -27,6 +27,10 @@ public class ScimSyncJobQueueManager {
     public ScimSyncJobQueue enqueueJobAndResetProcessed(ScimSyncJobQueue job) {
         return enqueueJob(job, true);
     }
+    public ScimSyncJobQueue findJob(String id) {
+        return em.find(ScimSyncJobQueue.class, id);
+    }
+
     public void dequeueJob(ScimSyncJobQueue job) {
         ScimSyncJobQueue existingJob = em.find(ScimSyncJobQueue.class, job.getId());
         if (existingJob == null) {
