@@ -16,7 +16,7 @@ import java.util.Date;
  * date: 10/15/2020 8:08 PM
  */
 @NamedQueries({
-    @NamedQuery(name="getPendingJobs", query="select u from ScimSyncJobQueue u where u.processed between 0 and 2 order by u.createdOn asc")
+    @NamedQuery(name="getPendingJobs", query="select u from ScimSyncJobQueue u where u.realmId = :realmId and u.processed between 0 and 2 order by u.createdOn asc")
 })
 @Data
 @ToString
