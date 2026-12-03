@@ -5,68 +5,60 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.Set;
 
 import org.junit.Test;
 
-import dev.suvera.keycloak.scim2.storage.jpa.ScimSyncJobQueue;
-
 public class ScimSyncRunnerTests {
-    /** The pending jobs by id; a job that runs without an exception leaves the queue. */
-    private final Map<String, ScimSyncJobQueue> queue = new LinkedHashMap<>();
     private final List<String> executed = new ArrayList<>();
     private final List<String> failed = new ArrayList<>();
 
     @Test
     public void failedJobDoesNotStopTheOtherJobs() {
-        enqueue("job-1", "job-2", "job-3");
-
-        boolean completed = run(2, "job-2", null);
+        boolean completed = run(List.of("job-1", "job-2", "job-3"), Set.of("job-2"), null);
 
         assertTrue(completed);
         assertEquals(List.of("job-1", "job-2", "job-3"), executed);
-        // The failed job stays pending, but is not fetched and run again in the same run.
         assertEquals(List.of("job-2"), failed);
-        assertEquals(List.of("job-2"), new ArrayList<>(queue.keySet()));
+    }
+
+    @Test
+    public void jobsAfterARunOfFailedJobsStillRun() {
+        // More failed jobs in a row than one batch of the earlier version held: the jobs after them still run.
+        List<String> jobIds = new ArrayList<>();
+        for (int i = 0; i < 1500; i++) {
+            jobIds.add("job-" + i);
+        }
+        Set<String> failing = Set.copyOf(jobIds.subList(0, 1200));
+
+        boolean completed = run(jobIds, failing, null);
+
+        assertTrue(completed);
+        assertEquals("each job runs once", jobIds, executed);
+        assertEquals(1200, failed.size());
     }
 
     @Test
     public void rateLimitStopsTheRun() {
-        enqueue("job-1", "job-2", "job-3");
-
-        boolean completed = run(1000, null, "job-2");
+        boolean completed = run(List.of("job-1", "job-2", "job-3"), Set.of(), "job-2");
 
         assertFalse(completed);
         assertEquals(List.of("job-1", "job-2"), executed);
-        assertEquals(List.of("job-2", "job-3"), new ArrayList<>(queue.keySet()));
+        assertTrue(failed.isEmpty());
     }
 
-    /** Runs the queue in batches of {@code batchSize}; {@code failing} throws, {@code rateLimited} is rate limited. */
-    private boolean run(int batchSize, String failing, String rateLimited) {
+    /** {@code failing} jobs throw, as a failed transaction does; {@code rateLimited} is rate limited. */
+    private boolean run(List<String> jobIds, Set<String> failing, String rateLimited) {
         return ScimSyncRunner.runPendingJobs(
-            () -> queue.values().stream().limit(batchSize).collect(Collectors.toList()),
-            job -> {
-                executed.add(job.getId());
-                if (job.getId().equals(failing)) {
-                    throw new IllegalStateException("Transaction of " + failing + " failed");
+            jobIds,
+            jobId -> {
+                executed.add(jobId);
+                if (failing.contains(jobId)) {
+                    throw new IllegalStateException("Transaction of " + jobId + " failed");
                 }
-                if (job.getId().equals(rateLimited)) {
-                    return false;
-                }
-                queue.remove(job.getId());
-                return true;
+                return !jobId.equals(rateLimited);
             },
-            (job, e) -> failed.add(job.getId()));
-    }
-
-    private void enqueue(String... ids) {
-        for (String id : ids) {
-            ScimSyncJobQueue job = new ScimSyncJobQueue();
-            job.setId(id);
-            queue.put(id, job);
-        }
+            (jobId, e) -> failed.add(jobId));
     }
 }
