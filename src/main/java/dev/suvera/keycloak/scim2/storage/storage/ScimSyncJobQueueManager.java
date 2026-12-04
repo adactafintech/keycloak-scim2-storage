@@ -42,12 +42,14 @@ public class ScimSyncJobQueueManager {
     }
 
     public void increaseRetry(ScimSyncJobQueue job) {
-        if (!em.contains(job)) {
-            em.merge(job);
+        // Not merge(): the change to a detached job would not be saved, and merge() would insert a removed job again.
+        ScimSyncJobQueue existingJob = em.find(ScimSyncJobQueue.class, job.getId());
+        if (existingJob == null) {
+            log.debugf("Job %s with action %s is no longer in the queue, no retry to count", job.getId(), job.getAction());
+            return;
         }
 
-        int current = job.getProcessed();
-        job.setProcessed(++current);
+        existingJob.setProcessed(existingJob.getProcessed() + 1);
 
         log.debugf("Increased retry count for job %s with action %s", job.getId(), job.getAction());
     }

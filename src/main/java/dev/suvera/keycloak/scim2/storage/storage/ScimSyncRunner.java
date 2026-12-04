@@ -4,6 +4,8 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import jakarta.persistence.EntityManager;
@@ -63,9 +65,9 @@ public class ScimSyncRunner {
     }
 
     public SynchronizationResult syncSince(Date lastSync, String realmId) {
-        log.infof("Starting syncing pending jobs.", lastSync, realmId);
-        SynchronizationResult result = callSyncJobs();
-        log.info("Syncing pending jobs completed.");
+        log.infof("Starting syncing pending jobs of realm %s.", realmId);
+        SynchronizationResult result = callSyncJobs(realmId);
+        log.infof("Syncing pending jobs of realm %s completed.", realmId);
         return result;
     }
 
@@ -113,38 +115,79 @@ public class ScimSyncRunner {
         });
     }
 
-    private SynchronizationResult callSyncJobs() {
+    private SynchronizationResult callSyncJobs(String realmId) {
         SynchronizationResult result = new SynchronizationResult();
 
-        for (List<ScimSyncJobQueue> jobs = fetchJobs(); !jobs.isEmpty(); jobs = fetchJobs()) {
-            for (ScimSyncJobQueue job : jobs) {
-                // The job stays pending, so fetching again would loop until the rate limit ends.
-                if (!executeJob(job, result)) {
-                    log.warn("The SCIM server rate limits the requests. The pending jobs stay in the queue "
-                            + "for the next \"Synchronize changed users\" run.");
-                    return result;
-                }
-            }
-        }
+        boolean completed = runPendingJobs(fetchPendingJobIds(realmId), jobId -> executeJob(jobId, result),
+                (jobId, e) -> {
+                    log.warnf(e, "SCIM sync job %s failed. It stays in the queue for the next "
+                            + "\"Synchronize changed users\" run.", jobId);
+                    result.increaseFailed();
+                    increaseRetry(jobId);
+                });
 
+        if (!completed) {
+            log.warn("The SCIM server rate limits the requests. The pending jobs stay in the queue "
+                    + "for the next \"Synchronize changed users\" run.");
+        }
         return result;
     }
 
-    private List<ScimSyncJobQueue> fetchJobs() {
-        List<ScimSyncJobQueue> jobs = new ArrayList<>();
-        KeycloakModelUtils.runJobInTransaction(sessionFactory, kcSession -> {
-            EntityManager em = kcSession.getProvider(JpaConnectionProvider.class).getEntityManager();
-            log.infof("Fetching new batch of pending jobs...");
-            em.createNamedQuery("getPendingJobs", ScimSyncJobQueue.class)
-                .setMaxResults(1000)
-                .getResultStream()
-                .forEach(jobs::add);
-        });
-        return jobs;
+    /**
+     * Runs each pending job once, in the order of {@code jobIds}. A job whose transaction fails goes to
+     * {@code onFailure}, and the run goes on with the next job.
+     *
+     * <p>The run works through the ids it fetched at the start, rather than fetching batches until the queue is
+     * empty: a job that fails stays pending, so fetching again would return it again. Paging after the last job
+     * instead would compare CREATED_ON, which SQL Server stores as DATETIME, with a bound parameter, and that isn't
+     * exact. Jobs added during the run wait for the next run, or for their own scheduled task.
+     *
+     * @return {@code false} when {@code execute} reports a rate limit; the job and the ones after it stay pending
+     */
+    static boolean runPendingJobs(List<String> jobIds, Predicate<String> execute,
+            BiConsumer<String, RuntimeException> onFailure) {
+        for (String jobId : jobIds) {
+            try {
+                if (!execute.test(jobId)) {
+                    return false;
+                }
+            } catch (RuntimeException e) {
+                onFailure.accept(jobId, e);
+            }
+        }
+        return true;
     }
 
-    private boolean executeJob(ScimSyncJobQueue job, SynchronizationResult result) {
+    private List<String> fetchPendingJobIds(String realmId) {
+        List<String> jobIds = new ArrayList<>();
+        KeycloakModelUtils.runJobInTransaction(sessionFactory, kcSession -> {
+            EntityManager em = kcSession.getProvider(JpaConnectionProvider.class).getEntityManager();
+            em.createNamedQuery("getPendingJobs", String.class)
+                .setParameter("realmId", realmId)
+                .getResultStream()
+                .forEach(jobIds::add);
+        });
+        log.infof("Found %d pending jobs in realm %s.", jobIds.size(), realmId);
+        return jobIds;
+    }
+
+    /** In a transaction of its own: the transaction of the failed job is rolled back. */
+    private void increaseRetry(String jobId) {
+        try {
+            KeycloakModelUtils.runJobInTransaction(sessionFactory, kcSession -> {
+                ScimSyncJobQueueManager queueManager = ScimSyncJobQueueManagerFactory.create(kcSession);
+                ScimSyncJobQueue job = queueManager.findJob(jobId);
+                if (job != null) {
+                    queueManager.increaseRetry(job);
+                }
+            });
+        } catch (RuntimeException e) {
+            log.warnf(e, "Could not increase the retry count of SCIM sync job %s.", jobId);
+        }
+    }
+
+    private boolean executeJob(String jobId, SynchronizationResult result) {
         return KeycloakModelUtils.runJobInTransactionWithResult(sessionFactory,
-                kcSession -> new ScimSyncJob(kcSession).executeQueued(job.getId(), result));
+                kcSession -> new ScimSyncJob(kcSession).executeQueued(jobId, result));
     }
 }
