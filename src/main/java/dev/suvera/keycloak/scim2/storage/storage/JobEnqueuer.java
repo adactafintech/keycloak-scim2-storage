@@ -8,7 +8,6 @@ import org.jboss.logging.MDC;
 import org.keycloak.models.AbstractKeycloakTransaction;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
-import org.keycloak.models.UserModel;
 import org.keycloak.models.utils.KeycloakModelUtils;
 import org.keycloak.storage.user.SynchronizationResult;
 import org.keycloak.timer.TimerProvider;
@@ -47,25 +46,6 @@ public class JobEnqueuer {
         queueManager.enqueueJobAndResetProcessed(entity);
 
         log.infof("External user with id %s scheduled to be added or updated.", userId);
-    }
-
-    public void enqueueUserCreateJobByUsername(String realmId, String username) {
-        session.getContext().setRealm(session.realms().getRealm(realmId));
-        RealmModel realmModel = session.realms().getRealm(realmId);
-        UserModel userModel = session.users().getUserByUsername(realmModel, username);
-
-        if (userModel == null) {
-            log.infof("Cannot find user with username %s", username);
-            return;
-        }
-
-        ScimSyncJobQueue entity = createJobQueue(realmModel.getId());
-        entity.setAction(ScimSyncJob.CREATE_USER);
-        entity.setComponentId(userModel.getFederationLink());
-        entity.setUserId(userModel.getId());
-
-        run(entity);
-        log.infof("User with id %s and username %s scheduled to be added or updated.", userModel.getId(), username);
     }
 
     public void enqueueUserCreateJob(String realmId, String componentId, String userId) {

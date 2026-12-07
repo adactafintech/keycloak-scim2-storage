@@ -95,26 +95,17 @@ public class ScimEventListener implements EventListenerProvider {
     }
 
     private void handleUserEvent(AdminEvent event) {
-        OperationType operationType = event.getOperationType();
+        // A created user is already in the queue: SkssStorageProvider.addUser enqueued it. Enqueuing it again here
+        // would query the database in the admin transaction and flush the new user. When that flush fails, for
+        // example as a deadlock victim, Keycloak logs KC-SERVICES0085, rolls the transaction back and still
+        // answers 201 Created, so the user is lost.
+        if (event.getOperationType() != OperationType.UPDATE) {
+            return;
+        }
+        logEventHandlingMessage(event);
 
-        if (operationType == OperationType.CREATE || operationType == OperationType.UPDATE) {
-            logEventHandlingMessage(event);
-
-            JsonNode representationJson = readJsonString(event.getRepresentation());
-
-            String userId = event.getResourcePath().split("/")[1];
-
-            if (representationJson != null) {
-                JsonNode usernameNode = representationJson.get("username");
-
-                if (userId != null) {
-                    if (operationType == OperationType.CREATE && usernameNode != null) {
-                        jobQueue.enqueueUserCreateJobByUsername(event.getRealmId(), usernameNode.asText());
-                    } else if (operationType == OperationType.UPDATE) {
-                        jobQueue.enqueueUserCreateJob(event.getRealmId(), userId);
-                    }
-                }
-            }
+        if (readJsonString(event.getRepresentation()) != null) {
+            jobQueue.enqueueUserCreateJob(event.getRealmId(), event.getResourcePath().split("/")[1]);
         }
     }
 
