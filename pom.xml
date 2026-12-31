@@ -330,6 +330,12 @@
                 <keycloak.version>26.5.6</keycloak.version>
             </properties>
         </profile>
+        <profile>
+            <id>keycloak-26-8-4</id>
+            <properties>
+                <keycloak.version>26.8.4</keycloak.version>
+            </properties>
+        </profile>
     </profiles>
 
     <build>
